@@ -1,0 +1,5 @@
+# Use a clean preprocessing environment (e.g. Python 3.10/3.11).
+numpy<2
+opencv-python-headless==4.11.0.86
+moviepy==1.0.3
+imageio-ffmpeg==0.5.1

@@ -31,6 +31,8 @@ class AudioVisualDataset(Dataset):
         num_frames: int = 8,
         spectrogram_mean: float = 2.5812705,
         spectrogram_std: float = 24.051544,
+        require_preprocessed_square: bool = False,
+        tensor_first: bool = False,
     ) -> None:
         super().__init__()
         if isinstance(annotations, (str, Path)):
@@ -46,20 +48,20 @@ class AudioVisualDataset(Dataset):
         self.audio_dir = Path(audio_dir).expanduser()
         self.visual_dir = Path(visual_dir).expanduser()
         self.num_frames = num_frames
+        self.require_preprocessed_square = require_preprocessed_square
         self.sample_rate = 16_000
         self.spectrogram_mean = spectrogram_mean
         self.spectrogram_std = spectrogram_std
 
-        self.image_transform = transforms.Compose(
-            (
-                transforms.Resize(224, antialias=True),
-                transforms.ToTensor(),
-                transforms.Normalize(
-                    mean=(0.485, 0.456, 0.406),
-                    std=(0.229, 0.224, 0.225),
-                ),
-            )
-        )
+        resize = transforms.Resize(224, antialias=True)
+        to_tensor = transforms.ToTensor()
+        spatial = (to_tensor, resize) if tensor_first else (resize, to_tensor)
+        self.image_transform = transforms.Compose((
+            *spatial,
+            transforms.Normalize(
+                mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225),
+            ),
+        ))
         self.mel_transform = torchaudio.transforms.MelSpectrogram(
             sample_rate=self.sample_rate,
             n_fft=400,
@@ -106,6 +108,13 @@ class AudioVisualDataset(Dataset):
         frames = []
         for index in indices:
             with Image.open(frame_paths[index]) as image:
+                if self.require_preprocessed_square and image.size != (224, 224):
+                    raise ValueError(
+                        f"AVE clip {clip_id}: {frame_paths[index].name} is "
+                        f"{image.width}x{image.height}, expected 224x224. "
+                        "Generate the frame cache with scripts/preprocess_ave.py "
+                        "before training (see docs/ave_preprocessing.md)."
+                    )
                 frames.append(self.image_transform(image.convert("RGB")))
         return torch.stack(frames).to(torch.float32)
 

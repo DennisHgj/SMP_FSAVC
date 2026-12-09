@@ -23,7 +23,10 @@ from utils.common import (
     trainable_parameter_count,
 )
 from utils.prototypes import estimate_prototypes
-from utils.training import evaluate, train_one_epoch
+from utils.training import (
+    add_training_profile, evaluate, legacy_scheduler, resolve_training_profile,
+    train_one_epoch,
+)
 
 
 DATASET_CLASS_COUNTS = {"AVE": 16, "VGGSound100": 60, "Kinetics-Sounds": 19}
@@ -49,7 +52,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--learning-rate", type=float, default=1e-4)
+    add_training_profile(parser)
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--alpha", type=float, default=1.0)
     parser.add_argument("--prototype-momentum", type=float, default=0.0)
@@ -81,6 +84,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vit-checkpoint", default=None)
     parser.add_argument("--text-model", default="openai/clip-vit-large-patch14")
     args = parser.parse_args()
+    resolve_training_profile(args)
     if args.num_classes is None:
         args.num_classes = DATASET_CLASS_COUNTS[args.dataset]
     if args.experiment_name == "smp_ave_source" and args.dataset != "AVE":
@@ -93,7 +97,11 @@ def make_data_loader(
     args: argparse.Namespace,
     shuffle: bool,
 ) -> DataLoader:
-    dataset = AudioVisualDataset(csv_path, args.audio_dir, args.visual_dir)
+    dataset = AudioVisualDataset(
+        csv_path, args.audio_dir, args.visual_dir,
+        require_preprocessed_square=args.dataset == "AVE",
+        tensor_first=args.training_profile == "legacy",
+    )
     return DataLoader(
         dataset,
         batch_size=args.batch_size,
@@ -203,8 +211,10 @@ def main(args: argparse.Namespace) -> None:
     optimizer = torch.optim.Adam(
         (parameter for parameter in model.parameters() if parameter.requires_grad),
         lr=args.learning_rate,
-        weight_decay=args.weight_decay,
+        weight_decay=(args.learning_rate * args.weight_decay
+                      if args.training_profile == "legacy" else args.weight_decay),
     )
+    scheduler = legacy_scheduler(optimizer, args.training_profile)
     criterion = nn.CrossEntropyLoss()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = args.output_dir / f"{args.experiment_name}.pt"
@@ -228,6 +238,7 @@ def main(args: argparse.Namespace) -> None:
             prototypes,
             device,
             args.alpha,
+            scheduler=scheduler,
         )
         prototypes = estimate_prototypes(
             model,
@@ -270,6 +281,7 @@ def main(args: argparse.Namespace) -> None:
                         "vit_model": args.vit_model,
                         "text_model": args.text_model,
                     },
+                    "training_profile": args.training_profile,
                     "source_label_config": {
                         "missing_class_policy": args.missing_class_policy,
                         "missing_source_classes": missing_source_classes,
@@ -282,6 +294,8 @@ def main(args: argparse.Namespace) -> None:
     save_json(
         args.output_dir / f"{args.experiment_name}.json",
         {
+            "training_profile": args.training_profile,
+            "learning_rate": args.learning_rate,
             "best_validation_accuracy": best_accuracy,
             "checkpoint": str(checkpoint_path),
             "missing_class_policy": args.missing_class_policy,

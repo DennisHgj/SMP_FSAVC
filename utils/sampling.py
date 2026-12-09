@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 
 import numpy as np
@@ -33,7 +34,7 @@ def sample_few_shot_task(
     query_pool: pd.DataFrame,
     selected_classes: list[int],
     k_shot: int,
-    rng: np.random.Generator,
+    rng: np.random.Generator | np.random.RandomState,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[int, int]]:
     """Sample support examples and remap labels to the task-local range."""
     if k_shot < 1:
@@ -42,13 +43,18 @@ def sample_few_shot_task(
     support_parts = []
     for label in selected_classes:
         candidates = support_pool[support_pool["label"] == label]
-        if len(candidates) < k_shot:
-            raise ValueError(
-                f"Class {label} contains {len(candidates)} support samples; "
-                f"{k_shot} are required"
-            )
-        indices = rng.choice(candidates.index.to_numpy(), size=k_shot, replace=False)
-        support_parts.append(candidates.loc[indices])
+        if isinstance(rng, np.random.RandomState):
+            support_parts.append(candidates.sample(
+                k_shot, replace=len(candidates) < k_shot, random_state=rng,
+            ))
+        else:
+            if len(candidates) < k_shot:
+                raise ValueError(
+                    f"Class {label} contains {len(candidates)} support samples; "
+                    f"{k_shot} are required"
+                )
+            indices = rng.choice(candidates.index.to_numpy(), size=k_shot, replace=False)
+            support_parts.append(candidates.loc[indices])
 
     support = pd.concat(support_parts, ignore_index=True)
     query = query_pool[query_pool["label"].isin(selected_classes)].copy()
@@ -57,3 +63,21 @@ def sample_few_shot_task(
     support["label"] = support["label"].map(class_map)
     query["label"] = query["label"].map(class_map)
     return support, query.reset_index(drop=True), class_map
+
+
+class EpisodeSampler:
+    """Use the archived sampling algorithms without relying on global RNG state."""
+
+    def __init__(self, seed: int, profile: str):
+        self.class_rng = random.Random(seed) if profile == "legacy" else None
+        self.support_rng = (np.random.RandomState(seed) if profile == "legacy"
+                            else np.random.default_rng(seed))
+
+    def classes(self, pool: pd.DataFrame, n_way: int) -> list[int]:
+        if self.class_rng is None:
+            return sample_classes(pool, n_way, self.support_rng)
+        classes = list(set(pool["label"].tolist()))
+        return sorted(self.class_rng.sample(classes, n_way))
+
+    def task(self, support, query, classes, k_shot):
+        return sample_few_shot_task(support, query, classes, k_shot, self.support_rng)

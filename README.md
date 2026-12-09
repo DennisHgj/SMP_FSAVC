@@ -96,6 +96,10 @@ CLIP directory with `--text-model`.
 
 ## Data preparation
 
+For AVE, see the [preprocessing and reproduction guide](docs/ave_preprocessing.md)
+for the media-cache script, input checks, and training profiles.
+
+
 The code expects WAV files, extracted RGB frames, and headerless CSV annotation
 files. Audio is resampled to 16 kHz when loaded. Each CSV row has at least three
 fields and may include an optional class-name field:

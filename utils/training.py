@@ -10,6 +10,31 @@ from torch import nn
 from .prototypes import PrototypeSet, prompt_tuned_regularization
 
 
+def add_training_profile(parser) -> None:
+    parser.add_argument(
+        "--training-profile", choices=("legacy", "release"),
+        help="Defaults to legacy for AVE and release for other datasets.",
+    )
+    parser.add_argument("--learning-rate", type=float, default=None)
+
+
+def resolve_training_profile(args) -> None:
+    if args.training_profile is None:
+        args.training_profile = "legacy" if args.dataset == "AVE" else "release"
+    if args.learning_rate is None:
+        args.learning_rate = 1e-3 if args.training_profile == "legacy" else 1e-4
+    if args.learning_rate <= 0:
+        raise ValueError("Learning rate must be positive")
+
+
+def legacy_scheduler(optimizer, profile):
+    if profile == "legacy":
+        return torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=30, eta_min=5e-4
+        )
+    return None
+
+
 def train_one_epoch(
     model: nn.Module,
     data_loader: Iterable,
@@ -18,6 +43,7 @@ def train_one_epoch(
     prototypes: PrototypeSet,
     device: torch.device,
     alpha: float,
+    scheduler=None,
 ) -> dict[str, float]:
     model.train()
     total_loss = total_correct = total_samples = 0
@@ -41,6 +67,8 @@ def train_one_epoch(
         loss = criterion(logits, labels) + ppr_loss
         loss.backward()
         optimizer.step()
+        if scheduler is not None:
+            scheduler.step()
 
         batch_size = labels.numel()
         total_loss += float(loss.detach()) * batch_size

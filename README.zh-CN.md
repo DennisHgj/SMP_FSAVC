@@ -58,6 +58,8 @@ pip install -r requirements.txt
 
 ## 数据格式
 
+See the [AVE preprocessing and reproduction guide](docs/ave_preprocessing.md).
+
 每个无表头 CSV 文件至少包含三列，也可以包含可选的类别名称列：
 
 ```text

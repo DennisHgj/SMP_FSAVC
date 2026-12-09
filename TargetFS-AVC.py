@@ -20,11 +20,13 @@ from utils.common import (
 )
 from utils.prototypes import estimate_prototypes
 from utils.sampling import (
+    EpisodeSampler,
     read_annotations,
-    sample_classes,
-    sample_few_shot_task,
 )
-from utils.training import evaluate, train_one_epoch
+from utils.training import (
+    add_training_profile, evaluate, legacy_scheduler, resolve_training_profile,
+    train_one_epoch,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,7 +50,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--num-workers", type=int, default=8)
-    parser.add_argument("--learning-rate", type=float, default=1e-4)
+    add_training_profile(parser)
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--alpha", type=float, default=1.0)
     parser.add_argument("--prototype-momentum", type=float, default=0.0)
@@ -70,6 +72,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vit-checkpoint", default=None)
     parser.add_argument("--text-model", default="openai/clip-vit-large-patch14")
     args = parser.parse_args()
+    resolve_training_profile(args)
     if args.experiment_name == "smp_5way_1shot":
         args.experiment_name = f"smp_{args.n_way}way_{args.k_shot}shot"
     return args
@@ -80,7 +83,11 @@ def make_loader(
     args: argparse.Namespace,
     shuffle: bool,
 ) -> DataLoader:
-    dataset = AudioVisualDataset(annotations, args.audio_dir, args.visual_dir)
+    dataset = AudioVisualDataset(
+        annotations, args.audio_dir, args.visual_dir,
+        require_preprocessed_square=args.dataset == "AVE",
+        tensor_first=args.training_profile == "legacy",
+    )
     return DataLoader(
         dataset,
         batch_size=args.batch_size,
@@ -155,6 +162,7 @@ def run_session(
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
+    scheduler = legacy_scheduler(optimizer, args.training_profile)
     criterion = nn.CrossEntropyLoss()
     prototypes = estimate_prototypes(model, prototype_loader, args.n_way, device)
 
@@ -170,6 +178,7 @@ def run_session(
             prototypes,
             device,
             args.alpha,
+            scheduler=scheduler,
         )
         prototypes = estimate_prototypes(
             model,
@@ -207,18 +216,17 @@ def main(args: argparse.Namespace) -> None:
     query_csv = args.few_shot_root / "fewshot_test.csv"
     support_pool = read_annotations(support_csv)
     query_pool = read_annotations(query_csv)
-    rng = np.random.default_rng(args.seed)
+    sampler = EpisodeSampler(args.seed, args.training_profile)
 
     session_results = []
     for class_round in range(args.class_rounds):
-        selected_classes = sample_classes(support_pool, args.n_way, rng)
+        selected_classes = sampler.classes(support_pool, args.n_way)
         for support_draw in range(args.support_draws):
-            support, query, class_map = sample_few_shot_task(
+            support, query, class_map = sampler.task(
                 support_pool,
                 query_pool,
                 selected_classes,
                 args.k_shot,
-                rng,
             )
             print(
                 f"Class round {class_round + 1}/{args.class_rounds}, "
@@ -232,6 +240,7 @@ def main(args: argparse.Namespace) -> None:
                     "support_draw": support_draw + 1,
                     "selected_classes": selected_classes,
                     "class_map": class_map,
+                    "support_clip_ids": support["clip_id"].astype(str).tolist(),
                 }
             )
             session_results.append(result)
@@ -244,6 +253,9 @@ def main(args: argparse.Namespace) -> None:
         "dataset": args.dataset,
         "n_way": args.n_way,
         "k_shot": args.k_shot,
+        "training_profile": args.training_profile,
+        "learning_rate": args.learning_rate,
+        "seed": args.seed,
         "num_sessions": len(session_results),
         "mean_accuracy": float(accuracies.mean()),
         "standard_deviation": float(accuracies.std()),
