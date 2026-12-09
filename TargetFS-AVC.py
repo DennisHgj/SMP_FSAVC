@@ -16,11 +16,12 @@ from dataloader import AudioVisualDataset
 from models import SMPModel
 from utils.common import (
     collate_audio_visual,
+    collate_legacy_caption_probe,
     resolve_device,
     save_json,
     seed_everything,
 )
-from utils.prototypes import estimate_prototypes
+from utils.prototypes import estimate_legacy_prototypes, estimate_prototypes
 from utils.sampling import (
     EpisodeSampler,
     read_annotations,
@@ -51,7 +52,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--support-draws", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--num-workers", type=int, default=None)
     add_training_profile(parser)
     parser.add_argument(
         "--late-fusion", choices=("auto", "concat2", "concat3"), default="auto",
@@ -92,15 +93,17 @@ def make_loader(
     dataset = AudioVisualDataset(
         annotations, args.audio_dir, args.visual_dir,
         require_preprocessed_square=args.dataset == "AVE",
-        tensor_first=args.training_profile == "legacy",
+        legacy=args.training_profile == "legacy",
     )
     return DataLoader(
         dataset,
         batch_size=args.batch_size,
         shuffle=shuffle,
-        num_workers=args.num_workers,
-        pin_memory=args.device.startswith("cuda"),
-        collate_fn=collate_audio_visual,
+        num_workers=(args.num_workers if args.num_workers is not None else
+                     (4 if args.training_profile == "legacy" else 8)),
+        pin_memory=args.training_profile != "legacy" and args.device.startswith("cuda"),
+        collate_fn=(collate_legacy_caption_probe if args.training_profile == "legacy" and not shuffle
+                    else collate_audio_visual),
     )
 
 
@@ -152,6 +155,7 @@ def run_session(
     device: torch.device,
     source_weights: dict,
 ) -> dict:
+    legacy = args.training_profile == "legacy"
     model = SMPModel(
         num_classes=args.n_way,
         adapter_dim=args.adapter_dim,
@@ -163,21 +167,29 @@ def run_session(
         vit_checkpoint=args.vit_checkpoint,
         text_model=args.text_model,
         late_fusion=args.late_fusion,
+        legacy_initialization=legacy,
     )
     load_source_weights(model, source_weights)
     model.to(device)
 
     train_loader = make_loader(support, args, shuffle=True)
-    prototype_loader = make_loader(support, args, shuffle=False)
+    prototype_loader = train_loader if legacy else make_loader(support, args, shuffle=False)
     query_loader = make_loader(query, args, shuffle=False)
     optimizer = torch.optim.Adam(
-        (parameter for parameter in model.parameters() if parameter.requires_grad),
+        model.parameters() if legacy else (p for p in model.parameters() if p.requires_grad),
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
     scheduler = legacy_scheduler(optimizer, args.training_profile)
     criterion = nn.CrossEntropyLoss()
-    prototypes = estimate_prototypes(model, prototype_loader, args.n_way, device)
+    def refresh(previous=None, epoch=0):
+        if legacy:
+            return estimate_legacy_prototypes(model, prototype_loader, args.n_way, device,
+                                              previous, args.prototype_momentum, epoch)
+        return estimate_prototypes(model, prototype_loader, args.n_way, device,
+                                   previous, args.prototype_momentum)
+
+    prototypes = refresh()
 
     best_accuracy = float("-inf")
     best_epoch = 0
@@ -192,16 +204,10 @@ def run_session(
             device,
             args.alpha,
             scheduler=scheduler,
+            legacy=legacy,
         )
-        prototypes = estimate_prototypes(
-            model,
-            prototype_loader,
-            args.n_way,
-            device,
-            previous=prototypes,
-            momentum=args.prototype_momentum,
-        )
-        query_metrics = evaluate(model, query_loader, criterion, device)
+        prototypes = refresh(prototypes, epoch - 1)
+        query_metrics = evaluate(model, query_loader, criterion, device, legacy=legacy)
         history.append(
             {"epoch": epoch, "train": train_metrics, "query": query_metrics}
         )
@@ -232,7 +238,7 @@ def main(args: argparse.Namespace) -> None:
     query_csv = args.few_shot_root / "fewshot_test.csv"
     support_pool = read_annotations(support_csv)
     query_pool = read_annotations(query_csv)
-    sampler = EpisodeSampler(args.seed, args.training_profile)
+    sampler = EpisodeSampler(args.seed, args.training_profile, shared_legacy_rng=True)
 
     session_results = []
     for class_round in range(args.class_rounds):
@@ -265,6 +271,10 @@ def main(args: argparse.Namespace) -> None:
     accuracies = np.asarray(
         [result["best_query_accuracy"] for result in session_results], dtype=float
     )
+    # The original CLI reports the spread of the class-round averages;
+    # retain the episode-level spread separately for transparent reporting.
+    reported = (accuracies.reshape(args.class_rounds, args.support_draws).mean(axis=1)
+                if args.training_profile == "legacy" else accuracies)
     summary = {
         "dataset": args.dataset,
         "n_way": args.n_way,
@@ -274,10 +284,13 @@ def main(args: argparse.Namespace) -> None:
         "learning_rate": args.learning_rate,
         "seed": args.seed,
         "num_sessions": len(session_results),
-        "mean_accuracy": float(accuracies.mean()),
-        "standard_deviation": float(accuracies.std()),
-        "minimum_accuracy": float(accuracies.min()),
-        "maximum_accuracy": float(accuracies.max()),
+        "mean_accuracy": float(reported.mean()),
+        "standard_deviation": float(reported.std()),
+        "minimum_accuracy": float(reported.min()),
+        "maximum_accuracy": float(reported.max()),
+        "statistics_scope": ("class_round_means" if args.training_profile == "legacy"
+                             else "episodes"),
+        "episode_standard_deviation": float(accuracies.std()),
         "sessions": session_results,
     }
     output_path = args.output_dir / f"{args.experiment_name}.json"

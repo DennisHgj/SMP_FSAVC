@@ -34,7 +34,7 @@ def sample_few_shot_task(
     query_pool: pd.DataFrame,
     selected_classes: list[int],
     k_shot: int,
-    rng: np.random.Generator | np.random.RandomState,
+    rng: np.random.Generator | np.random.RandomState | None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[int, int]]:
     """Sample support examples and remap labels to the task-local range."""
     if k_shot < 1:
@@ -43,7 +43,7 @@ def sample_few_shot_task(
     support_parts = []
     for label in selected_classes:
         candidates = support_pool[support_pool["label"] == label]
-        if isinstance(rng, np.random.RandomState):
+        if rng is None or isinstance(rng, np.random.RandomState):
             support_parts.append(candidates.sample(
                 k_shot, replace=len(candidates) < k_shot, random_state=rng,
             ))
@@ -66,12 +66,15 @@ def sample_few_shot_task(
 
 
 class EpisodeSampler:
-    """Use the archived sampling algorithms without relying on global RNG state."""
+    """Sample episodes with either the archived or the released protocol."""
 
-    def __init__(self, seed: int, profile: str):
-        self.class_rng = random.Random(seed) if profile == "legacy" else None
-        self.support_rng = (np.random.RandomState(seed) if profile == "legacy"
-                            else np.random.default_rng(seed))
+    def __init__(self, seed: int, profile: str, shared_legacy_rng: bool = False):
+        if profile == "legacy":
+            self.class_rng = random if shared_legacy_rng else random.Random(seed)
+            self.support_rng = None if shared_legacy_rng else np.random.RandomState(seed)
+        else:
+            self.class_rng = None
+            self.support_rng = np.random.default_rng(seed)
 
     def classes(self, pool: pd.DataFrame, n_way: int) -> list[int]:
         if self.class_rng is None:

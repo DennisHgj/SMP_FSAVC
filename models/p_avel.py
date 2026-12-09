@@ -24,6 +24,7 @@ class PromptRefinedAVLearner(nn.Module):
         adapter_dim: int = 16,
         attention_locations: str = "before,after",
         dropout: float = 0.1,
+        legacy_initialization: bool = False,
     ) -> None:
         super().__init__()
         locations = {item.strip() for item in attention_locations.split(",") if item}
@@ -39,12 +40,18 @@ class PromptRefinedAVLearner(nn.Module):
 
         self.spec_down = nn.Linear(hidden_dim, adapter_dim)
         self.spec_up = nn.Linear(adapter_dim, hidden_dim)
+        if legacy_initialization:
+            self._reset_layers(self.spec_down, self.spec_up)
         self.spec_conv = nn.Conv2d(
             adapter_dim, adapter_dim, kernel_size=3, padding=1
         )
+        if legacy_initialization:
+            self._reset_layers(self.spec_conv)
 
         self.rgb_down = nn.Linear(hidden_dim, adapter_dim)
         self.rgb_up = nn.Linear(adapter_dim, hidden_dim)
+        if legacy_initialization:
+            self._reset_layers(self.rgb_down, self.rgb_up)
         self.rgb_conv = nn.Conv3d(
             adapter_dim,
             adapter_dim,
@@ -52,9 +59,13 @@ class PromptRefinedAVLearner(nn.Module):
             padding=1,
             groups=adapter_dim,
         )
+        if legacy_initialization:
+            self._reset_layers(self.rgb_conv)
 
         self.text_down = nn.Linear(hidden_dim, adapter_dim)
         self.text_up = nn.Linear(adapter_dim, hidden_dim)
+        if legacy_initialization:
+            self._reset_layers(self.text_down, self.text_up)
 
         self.spec_scale = nn.Parameter(torch.zeros(1))
         self.rgb_scale = nn.Parameter(torch.zeros(1))
@@ -65,20 +76,13 @@ class PromptRefinedAVLearner(nn.Module):
         if self.use_attention_after:
             self.latent_fusion2 = PromptGuidedLatentAttention()
 
-        self._reset_parameters()
+        if not legacy_initialization:
+            self._reset_layers(self.spec_down, self.spec_up, self.rgb_down, self.rgb_up,
+                               self.text_down, self.text_up, self.spec_conv, self.rgb_conv)
 
-    def _reset_parameters(self) -> None:
-        for layer in (
-            self.spec_down,
-            self.spec_up,
-            self.rgb_down,
-            self.rgb_up,
-            self.text_down,
-            self.text_up,
-        ):
-            nn.init.xavier_uniform_(layer.weight)
-            nn.init.zeros_(layer.bias)
-        for layer in (self.spec_conv, self.rgb_conv):
+    @staticmethod
+    def _reset_layers(*layers) -> None:
+        for layer in layers:
             nn.init.xavier_uniform_(layer.weight)
             nn.init.zeros_(layer.bias)
 

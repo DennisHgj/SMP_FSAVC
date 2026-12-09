@@ -33,6 +33,7 @@ class AudioVisualDataset(Dataset):
         spectrogram_std: float = 24.051544,
         require_preprocessed_square: bool = False,
         tensor_first: bool = False,
+        legacy: bool = False,
     ) -> None:
         super().__init__()
         if isinstance(annotations, (str, Path)):
@@ -48,6 +49,7 @@ class AudioVisualDataset(Dataset):
         self.audio_dir = Path(audio_dir).expanduser()
         self.visual_dir = Path(visual_dir).expanduser()
         self.num_frames = num_frames
+        self.legacy = legacy
         self.require_preprocessed_square = require_preprocessed_square
         self.sample_rate = 16_000
         self.spectrogram_mean = spectrogram_mean
@@ -55,7 +57,10 @@ class AudioVisualDataset(Dataset):
 
         resize = transforms.Resize(224, antialias=True)
         to_tensor = transforms.ToTensor()
-        spatial = (to_tensor, resize) if tensor_first else (resize, to_tensor)
+        if legacy:
+            spatial = (to_tensor, transforms.ConvertImageDtype(torch.float32), resize)
+        else:
+            spatial = (to_tensor, resize) if tensor_first else (resize, to_tensor)
         self.image_transform = transforms.Compose((
             *spatial,
             transforms.Normalize(
@@ -85,7 +90,10 @@ class AudioVisualDataset(Dataset):
             waveform = torchaudio.functional.resample(
                 waveform, sample_rate, self.sample_rate
             )
-        waveform = (waveform - waveform.mean()) / waveform.std().clamp_min(1e-6)
+        deviation = waveform.std()
+        if not self.legacy:
+            deviation = deviation.clamp_min(1e-6)
+        waveform = (waveform - waveform.mean()) / deviation
         spectrogram = self.amplitude_to_db(self.mel_transform(waveform))
         spectrogram = (
             spectrogram - self.spectrogram_mean
@@ -96,11 +104,12 @@ class AudioVisualDataset(Dataset):
         directory = self.visual_dir / clip_id
         if not directory.is_dir():
             raise FileNotFoundError(f"Frame directory not found: {directory}")
-        frame_paths = sorted(
-            path
-            for path in directory.iterdir()
-            if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}
-        )
+        frame_paths = list(directory.iterdir())
+        if not self.legacy:
+            frame_paths = sorted(
+                path for path in frame_paths
+                if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"}
+            )
         if not frame_paths:
             raise FileNotFoundError(f"No image frames found in: {directory}")
 
@@ -115,7 +124,8 @@ class AudioVisualDataset(Dataset):
                         "Generate the frame cache with scripts/preprocess_ave.py "
                         "before training (see docs/ave_preprocessing.md)."
                     )
-                frames.append(self.image_transform(image.convert("RGB")))
+                pixels = np.asarray(image) / 255.0 if self.legacy else image.convert("RGB")
+                frames.append(self.image_transform(pixels))
         return torch.stack(frames).to(torch.float32)
 
     def __getitem__(self, index: int):

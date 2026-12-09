@@ -85,6 +85,7 @@ class SMPModel(nn.Module):
         text_model: str = DEFAULT_TEXT_MODEL,
         pretrained_backbone: bool = True,
         late_fusion: str = "concat2",
+        legacy_initialization: bool = False,
     ) -> None:
         super().__init__()
         if late_fusion not in {"concat2", "concat3"}:
@@ -93,8 +94,9 @@ class SMPModel(nn.Module):
         checkpoint_path = str(Path(vit_checkpoint).expanduser()) if vit_checkpoint else ""
         create_options = {
             "pretrained": pretrained_backbone and not checkpoint_path,
-            "num_classes": 0,
         }
+        if not legacy_initialization:
+            create_options["num_classes"] = 0
 
         self.v1 = timm.create_model(vit_model, **create_options)
         self.v2 = timm.create_model(vit_model, **create_options)
@@ -103,6 +105,10 @@ class SMPModel(nn.Module):
             load_vit_checkpoint(self.v2, checkpoint_path)
         self.processor = AutoProcessor.from_pretrained(text_model)
         self.text_model = CLIPModel.from_pretrained(text_model).text_model
+        if legacy_initialization:
+            for backbone in (self.v1, self.v2):
+                backbone.pre_logits = nn.Identity()
+                backbone.head = nn.Identity()
 
         hidden_dim = self.v1.embed_dim
         if hidden_dim != self.v2.embed_dim or hidden_dim != self.text_model.config.hidden_size:
@@ -133,13 +139,14 @@ class SMPModel(nn.Module):
                 adapter_dim=adapter_dim,
                 adapter_location=adapter_location,
                 attention_locations=attention_locations,
+                legacy_initialization=legacy_initialization,
             )
 
         self.spec_post_norm = self.v1.norm
         self.rgb_post_norm = self.v2.norm
         self.fusion_classification_net = ConcatClassificationHead(
             hidden_dim, num_modalities=3 if late_fusion == "concat3" else 2,
-            num_classes=num_classes,
+            num_classes=num_classes, legacy_initialization=legacy_initialization,
         )
 
     def _configure_trainable_parameters(self, tuning: str) -> None:

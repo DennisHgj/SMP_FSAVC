@@ -17,12 +17,13 @@ from dataloader import AudioVisualDataset
 from models import SMPModel
 from utils.common import (
     collate_audio_visual,
+    collate_legacy_caption_probe,
     resolve_device,
     save_json,
     seed_everything,
     trainable_parameter_count,
 )
-from utils.prototypes import estimate_prototypes
+from utils.prototypes import estimate_legacy_prototypes, estimate_prototypes
 from utils.training import (
     add_training_profile, evaluate, legacy_scheduler, resolve_training_profile,
     train_one_epoch,
@@ -50,7 +51,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--epochs", type=int, default=30)
     add_training_profile(parser)
     parser.add_argument(
@@ -109,15 +110,17 @@ def make_data_loader(
     dataset = AudioVisualDataset(
         csv_path, args.audio_dir, args.visual_dir,
         require_preprocessed_square=args.dataset == "AVE",
-        tensor_first=args.training_profile == "legacy",
+        legacy=args.training_profile == "legacy",
     )
     return DataLoader(
         dataset,
         batch_size=args.batch_size,
         shuffle=shuffle,
-        num_workers=args.num_workers,
-        pin_memory=args.device.startswith("cuda"),
-        collate_fn=collate_audio_visual,
+        num_workers=(args.num_workers if args.num_workers is not None else
+                     (16 if args.training_profile == "legacy" and csv_path.name == "pretrain.csv" else 8)),
+        pin_memory=args.training_profile != "legacy" and args.device.startswith("cuda"),
+        collate_fn=(collate_legacy_caption_probe if args.training_profile == "legacy"
+                    else collate_audio_visual),
     )
 
 
@@ -201,8 +204,9 @@ def main(args: argparse.Namespace) -> None:
     )
 
     train_loader = make_data_loader(train_csv, args, shuffle=True)
-    prototype_loader = make_data_loader(train_csv, args, shuffle=False)
-    validation_loader = make_data_loader(validation_csv, args, shuffle=False)
+    legacy = args.training_profile == "legacy"
+    prototype_loader = train_loader if legacy else make_data_loader(train_csv, args, shuffle=False)
+    validation_loader = make_data_loader(validation_csv, args, shuffle=legacy)
 
     model = SMPModel(
         num_classes=num_classes,
@@ -215,11 +219,12 @@ def main(args: argparse.Namespace) -> None:
         vit_checkpoint=args.vit_checkpoint,
         text_model=args.text_model,
         late_fusion=args.late_fusion,
+        legacy_initialization=legacy,
     ).to(device)
     print(f"Trainable parameters: {trainable_parameter_count(model):,}")
 
     optimizer = torch.optim.Adam(
-        (parameter for parameter in model.parameters() if parameter.requires_grad),
+        model.parameters() if legacy else (p for p in model.parameters() if p.requires_grad),
         lr=args.learning_rate,
         weight_decay=(args.learning_rate * args.weight_decay
                       if args.training_profile == "legacy" else args.weight_decay),
@@ -230,14 +235,16 @@ def main(args: argparse.Namespace) -> None:
     checkpoint_path = args.output_dir / f"{args.experiment_name}.pt"
     writer = SummaryWriter(log_dir=str(args.log_dir / args.experiment_name))
 
-    prototypes = estimate_prototypes(
-        model,
-        prototype_loader,
-        num_classes,
-        device,
-        allow_missing_classes=args.missing_class_policy == "allow",
-    )
-    best_accuracy = float("-inf")
+    def refresh(previous=None, epoch=0):
+        if legacy:
+            return estimate_legacy_prototypes(model, prototype_loader, num_classes, device,
+                                              previous, args.prototype_momentum, epoch)
+        return estimate_prototypes(model, prototype_loader, num_classes, device,
+                                   previous, args.prototype_momentum,
+                                   allow_missing_classes=args.missing_class_policy == "allow")
+
+    prototypes = refresh()
+    best_accuracy = 0.0 if legacy else float("-inf")
     history = []
     for epoch in range(1, args.epochs + 1):
         train_metrics = train_one_epoch(
@@ -249,17 +256,10 @@ def main(args: argparse.Namespace) -> None:
             device,
             args.alpha,
             scheduler=scheduler,
+            legacy=legacy,
         )
-        prototypes = estimate_prototypes(
-            model,
-            prototype_loader,
-            num_classes,
-            device,
-            previous=prototypes,
-            momentum=args.prototype_momentum,
-            allow_missing_classes=args.missing_class_policy == "allow",
-        )
-        validation_metrics = evaluate(model, validation_loader, criterion, device)
+        prototypes = refresh(prototypes, epoch - 1)
+        validation_metrics = evaluate(model, validation_loader, criterion, device, legacy=legacy)
         record = {
             "epoch": epoch,
             "train": train_metrics,

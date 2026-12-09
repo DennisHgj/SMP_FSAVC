@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+import numpy as np
 import torch
 from torch import nn
 
-from .prototypes import PrototypeSet, prompt_tuned_regularization
+from .prototypes import PrototypeSet, legacy_classification_loss, prompt_tuned_regularization
 
 
 def add_training_profile(parser) -> None:
@@ -44,6 +45,7 @@ def train_one_epoch(
     device: torch.device,
     alpha: float,
     scheduler=None,
+    legacy: bool = False,
 ) -> dict[str, float]:
     model.train()
     total_loss = total_correct = total_samples = 0
@@ -61,17 +63,22 @@ def train_one_epoch(
         labels = labels.to(device)
         optimizer.zero_grad(set_to_none=True)
         audio, visual, logits, text = model(spectrograms, frames, prompts)
-        ppr_loss, ppr_metrics = prompt_tuned_regularization(
-            audio, visual, text, labels, prototypes, criterion, alpha
-        )
-        loss = criterion(logits, labels) + ppr_loss
+        if legacy:
+            loss, ppr_metrics = legacy_classification_loss(
+                audio, visual, logits, text, labels, prototypes, criterion, alpha
+            )
+        else:
+            ppr_loss, ppr_metrics = prompt_tuned_regularization(
+                audio, visual, text, labels, prototypes, criterion, alpha
+            )
+            loss = criterion(logits, labels) + ppr_loss
         loss.backward()
         optimizer.step()
         if scheduler is not None:
             scheduler.step()
 
         batch_size = labels.numel()
-        total_loss += float(loss.detach()) * batch_size
+        total_loss += float(loss.detach()) * (1 if legacy else batch_size)
         total_correct += int((logits.argmax(dim=1) == labels).sum())
         total_samples += batch_size
         num_batches += 1
@@ -81,13 +88,17 @@ def train_one_epoch(
     if total_samples == 0:
         raise ValueError("Cannot train on an empty data loader")
     result = {
-        "loss": total_loss / total_samples,
-        "accuracy": 100.0 * total_correct / total_samples,
+        "loss": total_loss / (num_batches if legacy else total_samples),
+        "accuracy": accuracy_percent(total_correct, total_samples, legacy),
     }
     result.update(
         {name: value / num_batches for name, value in metric_totals.items()}
     )
     return result
+
+
+def accuracy_percent(correct, total, legacy=False):
+    return round(correct / total, 4) * 100 if legacy else 100.0 * correct / total
 
 
 @torch.no_grad()
@@ -96,21 +107,26 @@ def evaluate(
     data_loader: Iterable,
     criterion: nn.Module,
     device: torch.device,
+    legacy: bool = False,
 ) -> dict[str, float]:
     model.eval()
     total_loss = total_correct = total_samples = 0
+    batch_losses = []
     for spectrograms, frames, prompts, labels in data_loader:
         labels = labels.to(device)
         _, _, logits, _ = model(
             spectrograms.to(device), frames.to(device), prompts
         )
         batch_size = labels.numel()
-        total_loss += float(criterion(logits, labels)) * batch_size
-        total_correct += int((logits.argmax(dim=1) == labels).sum())
+        loss = float(criterion(logits, labels))
+        batch_losses.append(loss)
+        total_loss += loss * batch_size
+        scores = torch.softmax(logits, dim=1) if legacy else logits
+        total_correct += int((scores.argmax(dim=1) == labels).sum())
         total_samples += batch_size
     if total_samples == 0:
         raise ValueError("Cannot evaluate an empty data loader")
     return {
-        "loss": total_loss / total_samples,
-        "accuracy": 100.0 * total_correct / total_samples,
+        "loss": (float(np.mean(batch_losses)) if legacy else total_loss / total_samples),
+        "accuracy": accuracy_percent(total_correct, total_samples, legacy),
     }

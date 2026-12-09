@@ -17,6 +17,7 @@ class SMPFusionBlock(nn.Module):
         adapter_dim: int,
         adapter_location: str,
         attention_locations: str,
+        legacy_initialization: bool = False,
     ) -> None:
         super().__init__()
         if adapter_location not in {"attention", "mlp", "both"}:
@@ -44,11 +45,13 @@ class SMPFusionBlock(nn.Module):
         self.adapter_location = adapter_location
         if adapter_location in {"attention", "both"}:
             self.AVT_adapter_1 = PromptRefinedAVLearner(
-                hidden_dim, adapter_dim, attention_locations
+                hidden_dim, adapter_dim, attention_locations,
+                legacy_initialization=legacy_initialization,
             )
         if adapter_location in {"mlp", "both"}:
             self.AVT_adapter_2 = PromptRefinedAVLearner(
-                hidden_dim, adapter_dim, attention_locations
+                hidden_dim, adapter_dim, attention_locations,
+                legacy_initialization=legacy_initialization,
             )
 
     def _text_attention_forward(self, hidden_states, attention_mask, causal_mask):

@@ -37,6 +37,13 @@ def collate_audio_visual(batch):
     )
 
 
+def collate_legacy_caption_probe(batch):
+    # Original zero-probability caption shuffle still consumes one RNG draw.
+    collated = collate_audio_visual(batch)
+    random.random()
+    return collated
+
+
 def resolve_device(requested: str) -> torch.device:
     """Validate a requested device and provide a clear CUDA error."""
     device = torch.device(requested)

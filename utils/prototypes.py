@@ -47,6 +47,76 @@ def class_prototypes(
     return totals / counts.clamp_min(1).unsqueeze(1)
 
 
+def legacy_euclidean(inputs: torch.Tensor, prototypes: torch.Tensor) -> torch.Tensor:
+    """Reproduce EU_dist, including its operation order and boundary gradients."""
+    distances = torch.zeros(inputs.shape[0], prototypes.shape[0]).to(inputs.device)
+    for i in range(inputs.shape[0]):
+        for j in range(prototypes.shape[0]):
+            distances[i, j] = torch.sqrt(torch.dot(
+                inputs[i] - prototypes[j], inputs[i] - prototypes[j]
+            ))
+    return distances
+
+
+def _legacy_correct_class_confidence(logits, labels):
+    # The source recomputes softmax per example and adds in Python order.
+    softmax = nn.Softmax(dim=1)
+    return sum(softmax(logits)[i][labels[i]] for i in range(logits.size(0)))
+
+
+@torch.no_grad()
+def estimate_legacy_prototypes(model, data_loader, num_classes, device,
+                               previous=None, momentum=0.0, epoch=0):
+    model.eval()
+    embed_dim = model.spec_cls_token.shape[-1]
+    accum = [torch.zeros(num_classes, embed_dim).to(device) for _ in range(3)]
+    counts = [0] * num_classes
+    for spectrograms, frames, prompts, labels in data_loader:
+        audio, visual, _, text = model(spectrograms.to(device), frames.to(device), prompts)
+        for i, label in enumerate(labels.to(device)):
+            label = label.long()
+            counts[label] += 1
+            for total, values in zip(accum, (audio, visual, text)):
+                total[label, :] += values[i, :]
+    for index, count in enumerate(counts):
+        if count:
+            for total in accum:
+                total[index, :] /= count
+    current = PrototypeSet(*accum)
+    if epoch <= 0 or previous is None:
+        return current
+    return PrototypeSet(*(
+        (1 - momentum) * a + momentum * b
+        for a, b in zip(accum, (previous.audio, previous.visual, previous.text))
+    ))
+
+
+def legacy_classification_loss(audio, visual, logits, text, labels,
+                               prototypes, criterion, alpha):
+    """Original Mode 6 loss, including the discrete confidence branch."""
+    text_logits = -legacy_euclidean(text, prototypes.text)
+    quality = _legacy_correct_class_confidence(text_logits, labels) / text_logits.size(0)
+    quality = (torch.sin(torch.pi * quality - 0.5 * torch.pi) + 1) / 2
+    batch_audio_proto = prototypes.audio + quality * prototypes.text
+    batch_visual_proto = prototypes.visual + quality * prototypes.text
+    audio_logits = -legacy_euclidean(audio, batch_audio_proto)
+    visual_logits = -legacy_euclidean(visual, batch_visual_proto)
+    ratio = (_legacy_correct_class_confidence(audio_logits, labels)
+             / _legacy_correct_class_confidence(visual_logits, labels))
+    audio_loss = criterion(audio_logits, labels)
+    visual_loss = criterion(visual_logits, labels)
+    beta = lam = 0
+    if ratio > 1:
+        lam = torch.clip(ratio - 1, 0, 1) * alpha
+    elif ratio < 1:
+        beta = torch.clip((1 / ratio) - 1, 0, 1) * alpha
+    # Do not regroup the additions: the source adds CE first.
+    loss = criterion(logits, labels) + beta * audio_loss + lam * visual_loss
+    return loss, {"prompt_weight": float(quality.detach()),
+                  "audio_visual_ratio": float(ratio.detach()),
+                  "audio_weight": float(beta), "visual_weight": float(lam)}
+
+
 @torch.no_grad()
 def estimate_prototypes(
     model: nn.Module,

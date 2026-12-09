@@ -24,7 +24,10 @@ existing cache. For training, use `--visual-dir OUTPUT/rgb_frames` and
 - Video: OpenCV decodes frames in sequence, without an FPS override or a
   timestamp filter. Full frames are resized directly to 224×224 with
   `INTER_CUBIC`, then encoded at JPEG quality 95. The model loader selects eight
-  evenly indexed frames from the sorted cache; do not preselect eight frames.
+  evenly indexed frames from the cache; do not preselect eight frames.
+  The legacy profile follows the original filesystem enumeration order, so
+  use the same archived cache and verify frame order if moving it. Keep only
+  image frames in each clip directory. The release profile sorts file names.
   AVE training rejects non-square input with a clip-level diagnostic instead of
   allowing a batch stack failure.
 - Audio: MoviePy 1.0.3 decodes the MP4 audio track as 44.1 kHz stereo signed
@@ -72,3 +75,21 @@ An explicit incompatible mode is rejected. In both modes target initialization
 loads all shared tensors strictly, including the hidden classifier, and keeps
 only the new N-way output layer. Loading an archived checkpoint verifies
 compatibility; it does not establish that the checkpoint is the paper run.
+
+### What the legacy training profile preserves
+
+The legacy profile uses the original Mode 6 distance and loss operation order,
+including the zero-coefficient branch on equal modality confidence. It refreshes
+class prototypes under no gradient from the original shuffled training loader,
+uses the original loader defaults (source train/validation 16/8 workers, target
+train/query 4/4), and applies the original per-epoch accuracy rounding before
+choosing the best epoch. Legacy target summary spread is computed across the
+class-round means, as in the original CLI; episode standard deviation is
+recorded separately. For source pretraining, the validation loader also
+shuffles and the best checkpoint is saved only on strict improvement.
+
+These settings align training logic, not necessarily every numerical result:
+use the same ViT/CLIP assets, media and enumeration, dependency versions, and
+seed. GPU kernels and the unpublished historical run configuration can still
+differ. The release profile retains the vectorized P-PR, sorted frame order,
+separate prototype loader, and unrounded reporting.
