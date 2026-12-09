@@ -57,3 +57,18 @@ for other datasets. Neither profile changes the query-set reporting convention:
 each session reports its maximum query accuracy across epochs. Query labels do
 not enter training gradients, but this is not a held-out checkpoint-selection
 estimate.
+
+### Source checkpoint compatibility
+
+The AVE legacy source profile defaults to `--late-fusion concat3`: the classifier
+receives pooled audio, visual, and text features, in that order. The release
+source profile retains `concat2` (audio and visual only). Either source mode
+can be selected explicitly.
+
+The target runner defaults to `--late-fusion auto` and infers the head from the
+checkpoint's hidden classifier width and token width. For 768-dimensional
+embeddings, these widths are 2304 for `concat3` and 1536 for `concat2`.
+An explicit incompatible mode is rejected. In both modes target initialization
+loads all shared tensors strictly, including the hidden classifier, and keeps
+only the new N-way output layer. Loading an archived checkpoint verifies
+compatibility; it does not establish that the checkpoint is the paper run.

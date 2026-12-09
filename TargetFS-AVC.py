@@ -1,5 +1,7 @@
 """N-way K-shot target-set experiments for SMP."""
 
+from __future__ import annotations
+
 import argparse
 import os
 from pathlib import Path
@@ -51,6 +53,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--num-workers", type=int, default=8)
     add_training_profile(parser)
+    parser.add_argument(
+        "--late-fusion", choices=("auto", "concat2", "concat3"), default="auto",
+        help="Infer AV or AVT from the source checkpoint, or require an explicit match.",
+    )
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--alpha", type=float, default=1.0)
     parser.add_argument("--prototype-momentum", type=float, default=0.0)
@@ -98,47 +104,53 @@ def make_loader(
     )
 
 
-def load_source_weights(model: nn.Module, path: Path) -> None:
-    checkpoint = torch.load(path, map_location="cpu")
-    state_dict = checkpoint.get("model", checkpoint) if isinstance(checkpoint, dict) else checkpoint
-    classifier_prefixes = (
-        "fusion_classification_head.fc_action.",
-        "fusion_classification_net.fc_action.",
-    )
-    state_dict = {
-        name: value
-        for name, value in state_dict.items()
-        if not name.startswith(classifier_prefixes)
-    }
-    incompatible = model.load_state_dict(state_dict, strict=False)
-    allowed_classifier_prefixes = (
-        "fusion_classification_head.fc_action.",
-        "fusion_classification_net.fc_action.",
-    )
-    missing = [
-        name
-        for name in incompatible.missing_keys
-        if not name.startswith(allowed_classifier_prefixes)
-    ]
-    unexpected = [
-        name
-        for name in incompatible.unexpected_keys
-        if not name.startswith(allowed_classifier_prefixes)
-    ]
-    if missing or unexpected:
-        raise RuntimeError(
-            "The source checkpoint does not match this SMP configuration. "
-            f"Missing keys: {missing}; unexpected keys: {unexpected}. "
-            "Check the adapter dimension, begin layer, adapter location, and "
-            "latent-attention locations."
-        )
+def read_source_weights(path: Path) -> dict:
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    state = checkpoint.get("model", checkpoint) if isinstance(checkpoint, dict) else checkpoint
+    if not isinstance(state, dict) or not state or not all(
+        isinstance(k, str) and torch.is_tensor(v) for k, v in state.items()
+    ):
+        raise ValueError("Expected a raw or wrapped SMP source state dictionary")
+    return state
 
+
+def resolve_late_fusion(state: dict, requested: str = "auto") -> str:
+    feature_token = state.get("spec_cls_token")
+    hidden_layer = state.get("fusion_classification_net.fc1.weight")
+    if feature_token is None or feature_token.ndim != 3 or hidden_layer is None or hidden_layer.ndim != 2:
+        raise ValueError("Cannot infer late fusion: checkpoint is missing valid spec_cls_token or fc1.weight")
+    width = feature_token.shape[-1]
+    modes = {2 * width: "concat2", 3 * width: "concat3"}
+    detected = modes.get(hidden_layer.shape[1])
+    if not width or detected is None:
+        raise ValueError(f"Unsupported fusion head width {hidden_layer.shape[1]} for token width {width}")
+    if requested not in ("auto", detected):
+        raise ValueError(f"Checkpoint uses {detected}; --late-fusion {requested} is incompatible")
+    return detected
+
+
+def load_source_weights(model: nn.Module, checkpoint: Path | dict) -> None:
+    supplied = read_source_weights(checkpoint) if isinstance(checkpoint, Path) else checkpoint
+    resolve_late_fusion(supplied, model.late_fusion)
+
+    # Only the final source classifier is task-specific. Preserve every shared
+    # tensor, including all columns of the hidden fusion layer.
+    output_keys = {
+        "fusion_classification_net.fc_action.weight",
+        "fusion_classification_net.fc_action.bias",
+    }
+    historical_output_keys = {k.replace("_net.", "_head.") for k in output_keys}
+    target = model.state_dict()
+    mapped = {k: v for k, v in supplied.items() if k not in output_keys | historical_output_keys}
+    mapped.update({k: target[k] for k in output_keys})
+    model.load_state_dict(mapped, strict=True)
 
 def run_session(
     args: argparse.Namespace,
     support: pd.DataFrame,
     query: pd.DataFrame,
     device: torch.device,
+    source_weights: dict,
 ) -> dict:
     model = SMPModel(
         num_classes=args.n_way,
@@ -150,8 +162,9 @@ def run_session(
         vit_model=args.vit_model,
         vit_checkpoint=args.vit_checkpoint,
         text_model=args.text_model,
+        late_fusion=args.late_fusion,
     )
-    load_source_weights(model, args.pretrained_model)
+    load_source_weights(model, source_weights)
     model.to(device)
 
     train_loader = make_loader(support, args, shuffle=True)
@@ -212,6 +225,9 @@ def main(args: argparse.Namespace) -> None:
     device = resolve_device(args.device)
     if not args.pretrained_model.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {args.pretrained_model}")
+    source_weights = read_source_weights(args.pretrained_model)
+    args.late_fusion = resolve_late_fusion(source_weights, args.late_fusion)
+    print(f"Checkpoint late fusion: {args.late_fusion}", flush=True)
     support_csv = args.few_shot_root / "fewshot.csv"
     query_csv = args.few_shot_root / "fewshot_test.csv"
     support_pool = read_annotations(support_csv)
@@ -233,7 +249,7 @@ def main(args: argparse.Namespace) -> None:
                 f"support draw {support_draw + 1}/{args.support_draws}: "
                 f"classes={selected_classes}"
             )
-            result = run_session(args, support, query, device)
+            result = run_session(args, support, query, device, source_weights)
             result.update(
                 {
                     "class_round": class_round + 1,
@@ -254,6 +270,7 @@ def main(args: argparse.Namespace) -> None:
         "n_way": args.n_way,
         "k_shot": args.k_shot,
         "training_profile": args.training_profile,
+        "late_fusion": args.late_fusion,
         "learning_rate": args.learning_rate,
         "seed": args.seed,
         "num_sessions": len(session_results),

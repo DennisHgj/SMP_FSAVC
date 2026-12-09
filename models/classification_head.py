@@ -9,7 +9,7 @@ from torch import nn
 
 
 class ConcatClassificationHead(nn.Module):
-    """Classify the concatenated audio and visual CLS embeddings."""
+    """Classify concatenated audio, visual, and optionally text embeddings."""
 
     def __init__(
         self,

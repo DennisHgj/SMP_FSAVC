@@ -53,6 +53,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=8)
     parser.add_argument("--epochs", type=int, default=30)
     add_training_profile(parser)
+    parser.add_argument(
+        "--late-fusion", choices=("concat2", "concat3"),
+        help="Defaults to concat3 for the AVE legacy profile, concat2 otherwise.",
+    )
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--alpha", type=float, default=1.0)
     parser.add_argument("--prototype-momentum", type=float, default=0.0)
@@ -85,6 +89,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--text-model", default="openai/clip-vit-large-patch14")
     args = parser.parse_args()
     resolve_training_profile(args)
+    if args.late_fusion is None:
+        args.late_fusion = (
+            "concat3" if args.dataset == "AVE" and args.training_profile == "legacy"
+            else "concat2"
+        )
     if args.num_classes is None:
         args.num_classes = DATASET_CLASS_COUNTS[args.dataset]
     if args.experiment_name == "smp_ave_source" and args.dataset != "AVE":
@@ -205,6 +214,7 @@ def main(args: argparse.Namespace) -> None:
         vit_model=args.vit_model,
         vit_checkpoint=args.vit_checkpoint,
         text_model=args.text_model,
+        late_fusion=args.late_fusion,
     ).to(device)
     print(f"Trainable parameters: {trainable_parameter_count(model):,}")
 
@@ -280,6 +290,7 @@ def main(args: argparse.Namespace) -> None:
                         "tuning": args.tuning,
                         "vit_model": args.vit_model,
                         "text_model": args.text_model,
+                        "late_fusion": args.late_fusion,
                     },
                     "training_profile": args.training_profile,
                     "source_label_config": {
@@ -295,6 +306,7 @@ def main(args: argparse.Namespace) -> None:
         args.output_dir / f"{args.experiment_name}.json",
         {
             "training_profile": args.training_profile,
+            "late_fusion": args.late_fusion,
             "learning_rate": args.learning_rate,
             "best_validation_accuracy": best_accuracy,
             "checkpoint": str(checkpoint_path),

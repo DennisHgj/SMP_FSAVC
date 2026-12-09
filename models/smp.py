@@ -84,8 +84,12 @@ class SMPModel(nn.Module):
         vit_checkpoint: str | None = None,
         text_model: str = DEFAULT_TEXT_MODEL,
         pretrained_backbone: bool = True,
+        late_fusion: str = "concat2",
     ) -> None:
         super().__init__()
+        if late_fusion not in {"concat2", "concat3"}:
+            raise ValueError("late_fusion must be concat2 (AV) or concat3 (AVT)")
+        self.late_fusion = late_fusion
         checkpoint_path = str(Path(vit_checkpoint).expanduser()) if vit_checkpoint else ""
         create_options = {
             "pretrained": pretrained_backbone and not checkpoint_path,
@@ -134,7 +138,8 @@ class SMPModel(nn.Module):
         self.spec_post_norm = self.v1.norm
         self.rgb_post_norm = self.v2.norm
         self.fusion_classification_net = ConcatClassificationHead(
-            hidden_dim, num_modalities=2, num_classes=num_classes
+            hidden_dim, num_modalities=3 if late_fusion == "concat3" else 2,
+            num_classes=num_classes,
         )
 
     def _configure_trainable_parameters(self, tuning: str) -> None:
@@ -279,7 +284,9 @@ class SMPModel(nn.Module):
         text_tokens = self.text_model.final_layer_norm(text_state[0])
         batch_indices = torch.arange(text_tokens.shape[0], device=text_tokens.device)
         text_embedding = text_tokens[batch_indices, pooling_indices]
-        logits = self.fusion_classification_net(
-            (audio_embedding, visual_embedding)
-        )
+        # The legacy concat3 checkpoint stores columns in audio, visual, text order.
+        features = (audio_embedding, visual_embedding)
+        if self.late_fusion == "concat3":
+            features += (text_embedding,)
+        logits = self.fusion_classification_net(features)
         return audio_embedding, visual_embedding, logits, text_embedding
