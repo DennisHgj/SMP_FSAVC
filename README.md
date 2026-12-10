@@ -175,6 +175,19 @@ python SourcePretraining.py \
   --output-dir checkpoints
 ```
 
+The two source ViTs start from the same ImageNet ViT weights (not from an
+audio-specific checkpoint); the audio input is a log-Mel spectrogram. CLIP
+initializes the text encoder separately. To use a local ViT file and a local
+CLIP directory, pass `--vit-checkpoint` and `--text-model`.
+
+The exploratory six-gate initialization run can be configured by adding
+`--batch-size 8 --epochs 30 --seed 42 --learning-rate 0.001
+--gate-learning-rate 0.01 --gate-init 0.5 --experiment-name smp_ave_source_gate05`.
+Only the six types of latent-fusion scalars are changed; the outer adapter
+scales retain their original initialization and learning rate. The legacy
+cosine schedule still steps per batch. This is an opt-in source ablation,
+not the paper/default configuration, and has no corresponding target result.
+
 Use `python SourcePretraining.py --help` for all options. The best validation
 checkpoint is written to `<output-dir>/<experiment-name>.pt`.
 

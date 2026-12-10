@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+import math
+
 import numpy as np
 import torch
 from torch import nn
@@ -26,6 +28,61 @@ def resolve_training_profile(args) -> None:
         args.learning_rate = 1e-3 if args.training_profile == "legacy" else 1e-4
     if args.learning_rate <= 0:
         raise ValueError("Learning rate must be positive")
+
+
+SOURCE_GATE_NAMES = frozenset({
+    "A_T_V_gate", "V_T_A_gate", "T_A_gate", "T_V_gate",
+    "latent_gate1", "latent_gate2",
+})
+
+
+def source_optimizer(model, args):
+    legacy = args.training_profile == "legacy"
+    parameters = list(model.parameters() if legacy else
+                      (p for p in model.parameters() if p.requires_grad))
+    weight_decay = args.learning_rate * args.weight_decay if legacy else args.weight_decay
+    if args.gate_learning_rate is None:
+        return torch.optim.Adam(parameters, lr=args.learning_rate, weight_decay=weight_decay), {}
+
+    groups, rest = {key: [] for key in sorted(SOURCE_GATE_NAMES)}, []
+    for name, param in model.named_parameters():
+        leaf = name.rsplit(".", 1)[-1]
+        if leaf in SOURCE_GATE_NAMES:
+            if not param.requires_grad or param.numel() != 1:
+                raise ValueError(f"Expected one trainable scalar gate: {name}")
+            groups[leaf].append(param)
+        elif legacy or param.requires_grad:
+            rest.append(param)
+    counts = {key: len(params) for key, params in groups.items()}
+    if set(counts.values()) != {16}:
+        raise ValueError(f"Expected 16 gates per type in the AVE experiment: {counts}")
+    gates = [param for params in groups.values() for param in params]
+    if args.gate_init is not None:
+        with torch.no_grad():
+            for param in gates:
+                param.fill_(args.gate_init)
+    audit = {"gate_counts": counts, "gate_init": args.gate_init,
+             "gate_learning_rate": args.gate_learning_rate}
+    return torch.optim.Adam(
+        [{"params": rest}, {"params": gates, "lr": args.gate_learning_rate}],
+        lr=args.learning_rate, weight_decay=weight_decay,
+    ), audit
+
+
+def validate_source_gate_options(parser, args):
+    if args.gate_learning_rate is None:
+        if args.gate_init is not None:
+            parser.error("--gate-init requires --gate-learning-rate")
+        return
+    if not math.isfinite(args.gate_learning_rate) or args.gate_learning_rate <= 0:
+        parser.error("--gate-learning-rate must be finite and positive")
+    if args.gate_init is not None and not math.isfinite(args.gate_init):
+        parser.error("--gate-init must be finite")
+    if (args.dataset, args.training_profile, args.late_fusion,
+        args.begin_layer, args.adapter_dim, args.adapter_location, args.attention_locations) != (
+        "AVE", "legacy", "concat3", 4, 16, "mlp", "before,after"
+    ):
+        parser.error("Gate overrides require the AVE legacy concat3 architecture")
 
 
 def legacy_scheduler(optimizer, profile):

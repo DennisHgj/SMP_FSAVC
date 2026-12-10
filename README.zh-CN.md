@@ -105,6 +105,10 @@ python SourcePretraining.py \
   --output-dir checkpoints
 ```
 
+两路 ViT 使用同一份 ImageNet ViT 权重初始化，音频路输入为 log-Mel 频谱，不使用单独的音频预训练权重；CLIP 单独初始化文本编码器。
+
+如需复跑六类 gate 的 **source 消融**，在上述命令中加入 `--batch-size 8 --epochs 30 --seed 42 --learning-rate 0.001 --gate-learning-rate 0.01 --gate-init 0.5 --experiment-name smp_ave_source_gate05`。只修改六类门控参数，外层 adapter scale 和逐 batch 更新的余弦调度保持原样。该配置不是论文默认值，不对应已验证的 target 成绩。
+
 ## 目标域少样本训练
 
 以下命令执行论文中的 5-way 1-shot 协议。默认抽取 5 组类别，每组类别抽取

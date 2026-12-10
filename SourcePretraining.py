@@ -26,7 +26,7 @@ from utils.common import (
 from utils.prototypes import estimate_legacy_prototypes, estimate_prototypes
 from utils.training import (
     add_training_profile, evaluate, legacy_scheduler, resolve_training_profile,
-    train_one_epoch,
+    source_optimizer, train_one_epoch, validate_source_gate_options,
 )
 
 
@@ -88,6 +88,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--vit-checkpoint", default=None)
     parser.add_argument("--text-model", default="openai/clip-vit-large-patch14")
+    parser.add_argument("--gate-learning-rate", type=float, default=None,
+                        help="Optional Adam initial LR for the six source gate types (AVE legacy only).")
+    parser.add_argument("--gate-init", type=float, default=None,
+                        help="Optional common initialization for the six source gate types.")
     args = parser.parse_args()
     resolve_training_profile(args)
     if args.late_fusion is None:
@@ -99,6 +103,7 @@ def parse_args() -> argparse.Namespace:
         args.num_classes = DATASET_CLASS_COUNTS[args.dataset]
     if args.experiment_name == "smp_ave_source" and args.dataset != "AVE":
         args.experiment_name = f"smp_{args.dataset.lower().replace('-', '_')}_source"
+    validate_source_gate_options(parser, args)
     return args
 
 
@@ -223,12 +228,9 @@ def main(args: argparse.Namespace) -> None:
     ).to(device)
     print(f"Trainable parameters: {trainable_parameter_count(model):,}")
 
-    optimizer = torch.optim.Adam(
-        model.parameters() if legacy else (p for p in model.parameters() if p.requires_grad),
-        lr=args.learning_rate,
-        weight_decay=(args.learning_rate * args.weight_decay
-                      if args.training_profile == "legacy" else args.weight_decay),
-    )
+    optimizer, gate_config = source_optimizer(model, args)
+    if gate_config:
+        print(f"Source gate configuration: {gate_config}")
     scheduler = legacy_scheduler(optimizer, args.training_profile)
     criterion = nn.CrossEntropyLoss()
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -293,6 +295,7 @@ def main(args: argparse.Namespace) -> None:
                         "late_fusion": args.late_fusion,
                     },
                     "training_profile": args.training_profile,
+                    "source_gate_config": gate_config,
                     "source_label_config": {
                         "missing_class_policy": args.missing_class_policy,
                         "missing_source_classes": missing_source_classes,
@@ -308,6 +311,7 @@ def main(args: argparse.Namespace) -> None:
             "training_profile": args.training_profile,
             "late_fusion": args.late_fusion,
             "learning_rate": args.learning_rate,
+            "source_gate_config": gate_config,
             "best_validation_accuracy": best_accuracy,
             "checkpoint": str(checkpoint_path),
             "missing_class_policy": args.missing_class_policy,
