@@ -168,7 +168,7 @@ and places P-AVeL parallel to the MLP sublayer.
 ```bash
 python SourcePretraining.py \
   --dataset AVE \
-  --num-classes 16 \
+  --num-classes 16 --training-profile legacy --late-fusion concat3 --batch-size 8 \
   --annotation-root /path/to/annotations/source \
   --audio-dir /path/to/audio_files \
   --visual-dir /path/to/rgb_frames \
@@ -181,8 +181,7 @@ initializes the text encoder separately. To use a local ViT file and a local
 CLIP directory, pass `--vit-checkpoint` and `--text-model`.
 
 The exploratory six-gate initialization run can be configured by adding
-`--batch-size 8 --epochs 30 --seed 42 --learning-rate 0.001
---gate-learning-rate 0.01 --gate-init 0.5 --experiment-name smp_ave_source_gate05`.
+`--gate-learning-rate 0.01 --gate-init 0.5 --experiment-name smp_ave_source_gate05`.
 Only the six types of latent-fusion scalars are changed; the outer adapter
 scales retain their original initialization and learning rate. The legacy
 cosine schedule still steps per batch. This is an opt-in source ablation,
@@ -203,7 +202,7 @@ python TargetFS-AVC.py \
   --audio-dir /path/to/audio_files \
   --visual-dir /path/to/rgb_frames \
   --pretrained-model checkpoints/smp_ave_source.pt \
-  --n-way 5 \
+  --n-way 5 --training-profile legacy --late-fusion concat3 --batch-size 16 \
   --k-shot 1
 ```
 
@@ -220,7 +219,10 @@ only `--k-shot`.
 ## Reproducibility notes
 
 - The default seed is 42, as in the paper.
-- The default optimizer is Adam with learning rate `1e-4` and batch size 16.
+- The AVE legacy reproduction recipe uses Adam at `1e-3` with per-minibatch
+  cosine annealing (`T_max=30`, `eta_min=5e-4`), source batch size 8 and target
+  batch size 16. Both runners default to batch size 16; the reference
+  source run explicitly used batch size 8 after batch size 16 ran out of GPU memory.
 - ViT Transformer weights are frozen except the selected norm/bias tuning
   parameters. The audio patch projection, both positional embeddings and CLS
   tokens, and both final norms remain trainable as in the research code. The

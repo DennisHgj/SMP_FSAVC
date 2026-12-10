@@ -33,6 +33,7 @@ class PromptRefinedAVLearner(nn.Module):
             raise ValueError(f"Unknown latent-attention locations: {sorted(invalid)}")
 
         self.adapter_dim = adapter_dim
+        self.legacy_operation_order = legacy_initialization
         self.use_attention_before = "before" in locations
         self.use_attention_after = "after" in locations
         self.activation = QuickGELU()
@@ -72,9 +73,9 @@ class PromptRefinedAVLearner(nn.Module):
         self.text_scale = nn.Parameter(torch.zeros(1))
 
         if self.use_attention_before:
-            self.latent_fusion1 = PromptGuidedLatentAttention()
+            self.latent_fusion1 = PromptGuidedLatentAttention(legacy_initialization)
         if self.use_attention_after:
-            self.latent_fusion2 = PromptGuidedLatentAttention()
+            self.latent_fusion2 = PromptGuidedLatentAttention(legacy_initialization)
 
         if not legacy_initialization:
             self._reset_layers(self.spec_down, self.spec_up, self.rgb_down, self.rgb_up,
@@ -100,8 +101,13 @@ class PromptRefinedAVLearner(nn.Module):
         patches = patches.permute(0, 2, 3, 1).reshape(
             batch_size, frequency_bins * time_bins, self.adapter_dim
         )
-        cls_token = tokens[:, :1].transpose(1, 2).unsqueeze(-1)
-        cls_token = self.spec_conv(cls_token).flatten(2).transpose(1, 2)
+        if self.legacy_operation_order:
+            cls_token = tokens[:, :1].reshape(batch_size, 1, 1, self.adapter_dim)
+            cls_token = self.spec_conv(cls_token.permute(0, 3, 1, 2))
+            cls_token = cls_token.permute(0, 2, 3, 1).reshape(batch_size, 1, self.adapter_dim)
+        else:
+            cls_token = tokens[:, :1].transpose(1, 2).unsqueeze(-1)
+            cls_token = self.spec_conv(cls_token).flatten(2).transpose(1, 2)
         return self.dropout(self.activation(torch.cat((cls_token, patches), dim=1)))
 
     def _convolve_visual(
@@ -143,6 +149,13 @@ class PromptRefinedAVLearner(nn.Module):
 
         if self.use_attention_after:
             audio, visual, text = self.latent_fusion2(audio, visual, text)
+
+        if self.legacy_operation_order:
+            # The reference creates all projections before their gate multiplications.
+            audio_up = self.spec_up(audio)
+            visual_up = self.rgb_up(visual)
+            text_up = self.text_up(text)
+            return audio_up * self.spec_scale, visual_up * self.rgb_scale, text_up * self.text_scale
 
         return (
             self.spec_scale * self.spec_up(audio),

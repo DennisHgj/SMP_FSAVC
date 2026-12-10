@@ -15,8 +15,9 @@ class PromptGuidedLatentAttention(nn.Module):
     the weighting coefficients described in the paper.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, legacy_operation_order: bool = False) -> None:
         super().__init__()
+        self.legacy_operation_order = legacy_operation_order
         # Attribute names intentionally match the paper experiment checkpoint.
         self.T_A_gate = nn.Parameter(torch.zeros(1))
         self.T_V_gate = nn.Parameter(torch.zeros(1))
@@ -25,8 +26,8 @@ class PromptGuidedLatentAttention(nn.Module):
         self.latent_gate1 = nn.Parameter(torch.full((1,), 0.5))
         self.latent_gate2 = nn.Parameter(torch.full((1,), 0.5))
 
-    @staticmethod
     def cross_attention(
+        self,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
@@ -34,7 +35,8 @@ class PromptGuidedLatentAttention(nn.Module):
         """Parameter-free scaled dot-product cross-attention."""
         scale = query.shape[-1] ** -0.5
         weights = torch.softmax((query @ key.transpose(-2, -1)) * scale, dim=-1)
-        return weights @ value
+        output = weights @ value
+        return output.reshape(query.shape) if self.legacy_operation_order else output
 
     def forward(
         self,
@@ -50,10 +52,19 @@ class PromptGuidedLatentAttention(nn.Module):
         text_visual = text_tokens + self.latent_gate2 * visual_latent
 
         # Phase 2: cross-modal information returns to the full token sequences.
-        audio_update = self.cross_attention(audio_tokens, text_visual, text_visual)
-        visual_update = self.cross_attention(visual_tokens, text_audio, text_audio)
-        audio_tokens = audio_tokens + self.A_T_V_gate * audio_update
-        visual_tokens = visual_tokens + self.V_T_A_gate * visual_update
+        if self.legacy_operation_order:
+            # Complete the audio branch before building the visual branch in autograd.
+            audio_tokens = audio_tokens + self.A_T_V_gate * self.cross_attention(
+                audio_tokens, text_visual, text_visual
+            )
+            visual_tokens = visual_tokens + self.V_T_A_gate * self.cross_attention(
+                visual_tokens, text_audio, text_audio
+            )
+        else:
+            audio_update = self.cross_attention(audio_tokens, text_visual, text_visual)
+            visual_update = self.cross_attention(visual_tokens, text_audio, text_audio)
+            audio_tokens = audio_tokens + self.A_T_V_gate * audio_update
+            visual_tokens = visual_tokens + self.V_T_A_gate * visual_update
 
         # Phase 3: sum prompt and modality-aware tokens into the text stream.
         text_tokens = (

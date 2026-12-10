@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -26,6 +27,28 @@ class ReproductionTests(unittest.TestCase):
             args = SimpleNamespace(dataset=dataset, training_profile=None, learning_rate=None)
             resolve_training_profile(args)
             self.assertEqual((args.training_profile, args.learning_rate), (profile, lr))
+
+    def test_ave_source_and_target_cli_reproduction_defaults(self):
+        from SourcePretraining import parse_args as source_args
+        from importlib import import_module
+        target_args = import_module("TargetFS-AVC").parse_args
+        common = ["--audio-dir", ".", "--visual-dir", "."]
+        source = ["SourcePretraining.py", "--annotation-root", ".", *common]
+        with patch.object(sys, "argv", source):
+            args = source_args()
+        self.assertEqual((args.batch_size, args.epochs, args.learning_rate, args.seed,
+                          args.late_fusion, args.gate_learning_rate, args.gate_init),
+                         (16, 30, 0.001, 42, "concat3", None, None))
+        with patch.object(sys, "argv", source + ["--training-profile", "release"]):
+            self.assertEqual(source_args().batch_size, 16)
+        with patch.object(sys, "argv", source + ["--batch-size", "8"]):
+            self.assertEqual(source_args().batch_size, 8)
+        with patch.object(sys, "argv", ["TargetFS-AVC.py", "--few-shot-root", ".",
+                                        "--pretrained-model", "reference.pt", *common]):
+            args = target_args()
+        self.assertEqual((args.batch_size, args.epochs, args.learning_rate, args.seed,
+                          args.n_way, args.k_shot, args.class_rounds, args.support_draws),
+                         (16, 30, 0.001, 42, 5, 1, 5, 5))
 
     def test_legacy_sampler_matches_original_algorithms(self):
         pool = pd.DataFrame([(f"{x}-{i}", x, "caption") for x in range(8) for i in range(4)],

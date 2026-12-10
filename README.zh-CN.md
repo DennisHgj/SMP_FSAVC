@@ -98,7 +98,7 @@ VGGSound100 样例中的第四列用于保留可读类别名称，不会送入 S
 ```bash
 python SourcePretraining.py \
   --dataset AVE \
-  --num-classes 16 \
+  --num-classes 16 --training-profile legacy --late-fusion concat3 --batch-size 8 \
   --annotation-root /path/to/source_csv \
   --audio-dir /path/to/audio_files \
   --visual-dir /path/to/rgb_frames \
@@ -107,7 +107,9 @@ python SourcePretraining.py \
 
 两路 ViT 使用同一份 ImageNet ViT 权重初始化，音频路输入为 log-Mel 频谱，不使用单独的音频预训练权重；CLIP 单独初始化文本编码器。
 
-如需复跑六类 gate 的 **source 消融**，在上述命令中加入 `--batch-size 8 --epochs 30 --seed 42 --learning-rate 0.001 --gate-learning-rate 0.01 --gate-init 0.5 --experiment-name smp_ave_source_gate05`。只修改六类门控参数，外层 adapter scale 和逐 batch 更新的余弦调度保持原样。该配置不是论文默认值，不对应已验证的 target 成绩。
+如需复跑六类 gate 的 **source 消融**，在上述命令中加入 `--gate-learning-rate 0.01 --gate-init 0.5 --experiment-name smp_ave_source_gate05`。只修改六类门控参数，外层 adapter scale 和逐 batch 更新的余弦调度保持原样。该配置不是论文默认值，不对应已验证的 target 成绩。
+
+AVE 的默认复现配置用 Adam（初始学习率 0.001，逐批次更新余弦调度），两阶段的 batch size 默认均为 16。上面的复现命令为源域显式指定 8，因为当时用 16 超过了显存上限；目标域仍用 16。两阶段均不早停。源域只在验证准确率严格提高时保存 checkpoint；目标域从该 checkpoint 初始化，仅重置最后一层分类器。
 
 ## 目标域少样本训练
 
@@ -121,7 +123,7 @@ python TargetFS-AVC.py \
   --audio-dir /path/to/audio_files \
   --visual-dir /path/to/rgb_frames \
   --pretrained-model checkpoints/smp_ave_source.pt \
-  --n-way 5 \
+  --n-way 5 --training-profile legacy --late-fusion concat3 --batch-size 16 \
   --k-shot 1
 ```
 

@@ -61,6 +61,24 @@ each session reports its maximum query accuracy across epochs. Query labels do
 not enter training gradients, but this is not a held-out checkpoint-selection
 estimate.
 
+### Default-learning-rate AVE reproduction recipe
+
+Use seed 42 and the legacy concat3 architecture for both stages. Source
+pretraining starts from the ImageNet ViT and CLIP assets, uses batch size 8
+and runs 30 epochs without early stopping. Both runners default to 16; pass
+`--batch-size 8` explicitly for the reference source run, which hit the GPU
+memory limit at batch size 16. Keep the checkpoint with the
+highest source validation accuracy (earliest on a tie). In target training,
+load that checkpoint, replace only the final classifier, and use batch size
+16, 5-way 1-shot, 5 class draws x 5 support draws and 30 epochs per session.
+Use zero audio delay, no caption shuffling and no gate overrides. Report
+the mean of the best query accuracies per session.
+
+The reference target run used an RTX A6000 and PyTorch 2.0.1 with CUDA
+11.8 (torchvision 0.15.2, torchaudio 2.0.2, timm 0.9.7,
+transformers 4.25.1, NumPy 1.24.4, pandas 1.5.0). Matching the recipe
+does not by itself guarantee identical scores.
+
 ### Source checkpoint compatibility
 
 The AVE legacy source profile defaults to `--late-fusion concat3`: the classifier
